@@ -1,0 +1,156 @@
+# ==============================================================================
+# TaskFlow Docker Compose Configuration (Stage 2: Containerized 3-Tier Stack)
+# ==============================================================================
+# What Docker Compose does:
+#   Instead of manually running long `docker run` commands for every database,
+#   API, and web server, Docker Compose reads this declarative YAML file and
+#   creates the network, volumes, and containers together with ONE command:
+#     docker compose up -d --build
+#
+# Note on Docker Compose v2+:
+#   Modern Docker Compose no longer needs a top-level `version:` key.
+# ==============================================================================
+
+services:
+  # ----------------------------------------------------------------------------
+  # Tier 3: PostgreSQL Database (Persistent Source of Truth)
+  # ----------------------------------------------------------------------------
+  postgres:
+    image: postgres:16.8-alpine
+    container_name: taskflow-postgres
+    restart: unless-stopped
+    environment:
+      # Uses values from `.env` if present, otherwise falls back to safe local defaults.
+      POSTGRES_DB: ${PGDATABASE:-taskflow}
+      POSTGRES_USER: ${PGUSER:-taskflow_user}
+      POSTGRES_PASSWORD: ${PGPASSWORD:-taskflow_dev_password}
+    ports:
+      # Published to localhost:5432 so you can inspect tables with GUI tools or psql.
+      # In AWS production (Stage 9), RDS PostgreSQL sits in a PRIVATE subnet with
+      # NO public internet port!
+      - "5432:5432"
+    volumes:
+      # Named Docker volume persists `/var/lib/postgresql/data` OUTSIDE the container.
+      # If the postgres container is deleted or upgraded, your tasks survive!
+      # Running `docker compose down -v` DELETES this volume and wipes all data.
+      - taskflow_pgdata:/var/lib/postgresql/data
+    networks:
+      - taskflow-net
+    healthcheck:
+      # `pg_isready` verifies PostgreSQL is actually accepting SQL connections,
+      # not merely that the container process has started.
+      test: ["CMD-SHELL", "pg_isready -U ${PGUSER:-taskflow_user} -d ${PGDATABASE:-taskflow}"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+      start_period: 10s
+
+  # ----------------------------------------------------------------------------
+  # Tier 3: Redis In-Memory Cache (Stage 3)
+  # ----------------------------------------------------------------------------
+  # Why Redis has NO persistent volume here:
+  #   In TaskFlow, Redis is a pure performance cache (PostgreSQL is the source
+  #   of truth). If Redis restarts, the cache starts cold and repopulates
+  #   automatically via Cache-Aside on the next read.
+  redis:
+    image: redis:7.4.2-alpine
+    container_name: taskflow-redis
+    restart: unless-stopped
+    ports:
+      - "6379:6379"
+    networks:
+      - taskflow-net
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 5
+      start_period: 5s
+
+  # ----------------------------------------------------------------------------
+  # Tier 2: Node.js + Express Backend API
+  # ----------------------------------------------------------------------------
+  backend:
+    build:
+      context: ./backend
+      dockerfile: Dockerfile
+    container_name: taskflow-backend
+    restart: unless-stopped
+    environment:
+      PORT: 4000
+      NODE_ENV: production
+      APP_VERSION: v1-docker
+      CORS_ORIGIN: http://localhost:${FRONTEND_PORT:-3000}
+      # CRITICAL DOCKER NETWORKING CONCEPT:
+      # Inside a container, `localhost` means THAT container itself, NOT your host
+      # or other containers! To reach PostgreSQL, `backend` connects to the
+      # Docker Compose service name `postgres`, which Docker's internal DNS
+      # resolves to the postgres container's private bridge IP.
+      PGHOST: postgres
+      PGPORT: 5432
+      PGDATABASE: ${PGDATABASE:-taskflow}
+      PGUSER: ${PGUSER:-taskflow_user}
+      PGPASSWORD: ${PGPASSWORD:-taskflow_dev_password}
+      # Redis connection & Stale-While-Revalidate timings
+      REDIS_URL: redis://redis:6379
+      CACHE_FRESH_SECONDS: ${CACHE_FRESH_SECONDS:-10}
+      CACHE_TTL_SECONDS: ${CACHE_TTL_SECONDS:-30}
+    ports:
+      # Exposed for direct API debugging/health checks (`http://localhost:4000/health`).
+      - "4000:4000"
+    depends_on:
+      postgres:
+        # Wait until PostgreSQL passes its healthcheck before starting the API.
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    networks:
+      - taskflow-net
+    healthcheck:
+      test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:4000/health').then(r => process.exit(r.ok ? 0 : 1)).catch(() => process.exit(1))"]
+      interval: 10s
+      timeout: 3s
+      retries: 5
+      start_period: 15s
+
+  # ----------------------------------------------------------------------------
+  # Tier 1: Nginx Frontend Server + Reverse Proxy
+  # ----------------------------------------------------------------------------
+  frontend:
+    build:
+      context: ./frontend
+      dockerfile: Dockerfile
+    container_name: taskflow-frontend
+    restart: unless-stopped
+    ports:
+      # Maps host port 3000 (your browser) -> container port 80 (Nginx).
+      - "${FRONTEND_PORT:-3000}:80"
+    depends_on:
+      backend:
+        condition: service_healthy
+    networks:
+      - taskflow-net
+    healthcheck:
+      test: ["CMD", "wget", "-qO-", "http://127.0.0.1/nginx-health"]
+      interval: 10s
+      timeout: 3s
+      retries: 3
+      start_period: 5s
+
+# ------------------------------------------------------------------------------
+# Custom Bridge Network:
+#   Containers on `taskflow-net` get automatic service-name DNS resolution
+#   (e.g., `frontend` -> `http://backend:4000`, `backend` -> `postgres:5432`),
+#   isolated from unrelated containers on your machine.
+# ------------------------------------------------------------------------------
+networks:
+  taskflow-net:
+    driver: bridge
+
+# ------------------------------------------------------------------------------
+# Named Persistent Volume:
+#   Managed by Docker on the host filesystem (inside WSL2 on Windows).
+# ------------------------------------------------------------------------------
+volumes:
+  taskflow_pgdata:
+

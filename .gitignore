@@ -1,0 +1,23 @@
+# Dependencies
+node_modules/
+npm-debug.log*
+
+# Environment files (never commit real secrets or local overrides)
+.env
+.env.local
+.env.*.local
+
+# Build outputs
+frontend/dist/
+build/
+
+# Logs & OS files
+*.log
+.DS_Store
+Thumbs.db
+
+# Terraform local state (added in Stage 8/9)
+.terraform/
+*.tfstate
+*.tfstate.*
+

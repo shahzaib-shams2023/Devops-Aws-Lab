@@ -1,0 +1,13 @@
+# Exclude host dependencies and secrets from the Docker build context.
+# Why this matters:
+#   1. Keeps builds fast (we don't send thousands of Windows node_modules files
+#      into the Linux container build).
+#   2. Ensures native binaries or OS-specific packages are installed cleanly
+#      for Alpine Linux inside the image.
+#   3. Prevents accidentally baking `.env` secrets into a Docker image!
+node_modules
+npm-debug.log*
+.env
+.env.*
+test
+
