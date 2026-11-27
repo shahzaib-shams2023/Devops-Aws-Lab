@@ -10,6 +10,7 @@ import { fileURLToPath } from 'node:url';
 import dotenv from 'dotenv';
 import { createDatabase } from './config/db.js';
 import { createRedisCache } from './config/redis.js';
+import { createKafkaProducer } from './config/kafka.js';
 import { createTaskCache } from './services/taskCache.js';
 import { createApp } from './app.js';
 
@@ -22,7 +23,8 @@ const port = Number(process.env.PORT ?? 4000);
 const db = createDatabase();
 const redisCache = createRedisCache();
 const taskCache = createTaskCache(redisCache);
-const app = createApp(db, { redisCache, taskCache });
+const kafkaProducer = createKafkaProducer();
+const app = createApp(db, { redisCache, taskCache, kafkaProducer });
 
 async function start() {
   try {
@@ -35,8 +37,8 @@ async function start() {
     console.warn('[DB] API will stay running and retry automatically on incoming requests.');
   }
 
-  // Non-fatal Redis connection: API falls back to PostgreSQL if Redis is down.
-  await redisCache.connect();
+  // Non-fatal Redis & Kafka connections: API degrades gracefully if either is down.
+  await Promise.all([redisCache.connect(), kafkaProducer.connect()]);
 
   const server = app.listen(port, () => {
     console.log(`[API] TaskFlow backend listening on http://localhost:${port}`);
@@ -46,13 +48,13 @@ async function start() {
    * Graceful Shutdown:
    * When Docker (`docker stop`) or Kubernetes terminates a container, it sends
    * SIGTERM. Closing the HTTP server first lets in-flight requests finish before
-   * closing PostgreSQL and Redis connections cleanly.
+   * closing PostgreSQL, Redis, and Kafka connections cleanly.
    */
   async function shutdown(signal) {
     console.log(`\n[API] Received ${signal}. Shutting down gracefully...`);
     server.close(async () => {
-      await Promise.all([db.close(), redisCache.close()]);
-      console.log('[API] HTTP server, database pool, and Redis client closed.');
+      await Promise.all([db.close(), redisCache.close(), kafkaProducer.close()]);
+      console.log('[API] HTTP server, database pool, Redis, and Kafka producer closed.');
       process.exit(0);
     });
   }

@@ -131,7 +131,8 @@ export default function App() {
         </div>
         <div className={`status-badge status-${health.status}`}>
           API: {health.status} | DB: {health.dependencies?.database || 'unknown'} | Redis:{' '}
-          {health.dependencies?.redis || 'unknown'}
+          {health.dependencies?.redis || 'unknown'} | Kafka:{' '}
+          {health.dependencies?.kafka || 'unknown'}
         </div>
       </header>
 

@@ -28,10 +28,15 @@ Use this checklist to move through the lab one working stage at a time. Never ru
   - [x] Verify `MISS` -> `HIT-FRESH`, write invalidation, Redis TTL, and graceful fallback when Redis stops
   - **What to learn before Stage 4:** Cache-aside vs write-through, TTL vs invalidation, why SWR improves tail latency, how `SET NX EX` prevents stampedes, and why caches must tolerate outages.
 
-- [ ] **Stage 4: Apache Kafka & Event-Driven Architecture** *(Next Up)*
-  - Kafka broker, topics, partitions, producers, consumer groups, offsets, `task.*` events, activity consumer, idempotency, and outbox pattern notes.
+- [x] **Stage 4: Apache Kafka & Event-Driven Architecture** *(Completed)*
+  - [x] Add `apache/kafka:3.9.0` (KRaft mode, 3 partitions) to `docker-compose.yml` and `kafkajs@2.2.4`
+  - [x] Publish `task.created`, `task.updated`, `task.completed`/`task.reopened`, and `task.deleted` events from `backend`
+  - [x] Build decoupled `workers/kafka-consumer` service with idempotent `event_id` deduplication (`ON CONFLICT DO NOTHING`)
+  - [x] Add unit tests and Part 7 (Kafka, Consumer Groups, Offsets, Idempotency, Outbox Pattern) in `doc.md`
+  - [x] Verify live pub/sub and offline consumer catch-up from committed offset
+  - **What to learn before Stage 5:** Topics vs partitions, consumer groups & offsets, at-least-once delivery + idempotency, and the Transactional Outbox Pattern.
 
-- [ ] **Stage 5: SQS-Compatible Message Queues & Background Workers**
+- [ ] **Stage 5: SQS-Compatible Message Queues & Background Workers** *(Next Up)*
   - Free local SQS-compatible queue (ElasticMQ or LocalStack community), async notification worker, visibility timeout, retries, and dead-letter queue (DLQ).
 
 - [ ] **Stage 6: Local Kubernetes Deployment (Kind / Minikube)**

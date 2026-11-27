@@ -38,8 +38,37 @@ function validateTaskInput(body) {
   return { title, description };
 }
 
-export function createTasksRouter(db, taskCache = null) {
+export function createTasksRouter(db, optionsOrCache = null) {
   const router = Router();
+  const isOptionsObj =
+    optionsOrCache &&
+    (Object.hasOwn(optionsOrCache, 'taskCache') || Object.hasOwn(optionsOrCache, 'kafkaProducer'));
+  const taskCache = isOptionsObj ? optionsOrCache.taskCache : optionsOrCache;
+  const kafkaProducer = isOptionsObj ? optionsOrCache.kafkaProducer : null;
+
+  /**
+   * Publishes a domain event to Kafka so the decoupled `kafka-consumer` worker
+   * records the audit log asynchronously. Falls back to a direct PostgreSQL
+   * insert if Kafka is not configured or temporarily offline.
+   */
+  async function emitTaskEvent({ eventType, action, taskId, taskTitle, details }) {
+    if (kafkaProducer) {
+      const { published } = await kafkaProducer.publishTaskEvent({
+        eventType,
+        taskId,
+        taskTitle,
+        details
+      });
+      if (published) return;
+    }
+
+    const fkId = action === 'deleted' ? null : taskId;
+    await db.query(
+      `INSERT INTO task_activities (task_id, task_title, action, details)
+       VALUES ($1, $2, $3, $4)`,
+      [fkId, taskTitle, action, details]
+    );
+  }
 
   async function fetchTasksFromPostgres() {
     const result = await db.query(
@@ -103,19 +132,20 @@ export function createTasksRouter(db, taskCache = null) {
          RETURNING id, title, description, completed, created_at, updated_at`,
         [validated.title, validated.description]
       );
-      const created = insertTask.rows[0];
-
-      await client.query(
-        `INSERT INTO task_activities (task_id, task_title, action, details)
-         VALUES ($1, $2, $3, $4)`,
-        [created.id, created.title, 'created', 'Task created in PostgreSQL']
-      );
-
-      return created;
+      return insertTask.rows[0];
     });
 
     // Invalidate cached task list AFTER PostgreSQL commit succeeds.
     if (taskCache) await taskCache.invalidateTasks();
+
+    // Publish event to Kafka (or fallback to direct activity insert if Kafka is down).
+    await emitTaskEvent({
+      eventType: 'task.created',
+      action: 'created',
+      taskId: task.id,
+      taskTitle: task.title,
+      details: 'Task created in PostgreSQL'
+    });
 
     return res.status(201).json({ task });
   });
@@ -143,19 +173,7 @@ export function createTasksRouter(db, taskCache = null) {
          RETURNING id, title, description, completed, created_at, updated_at`,
         [validated.title, validated.description, id]
       );
-
-      if (updateResult.rows.length === 0) {
-        return null;
-      }
-
-      const task = updateResult.rows[0];
-      await client.query(
-        `INSERT INTO task_activities (task_id, task_title, action, details)
-         VALUES ($1, $2, $3, $4)`,
-        [task.id, task.title, 'updated', 'Task title/description updated']
-      );
-
-      return task;
+      return updateResult.rows[0] ?? null;
     });
 
     if (!updatedTask) {
@@ -163,6 +181,14 @@ export function createTasksRouter(db, taskCache = null) {
     }
 
     if (taskCache) await taskCache.invalidateTasks();
+
+    await emitTaskEvent({
+      eventType: 'task.updated',
+      action: 'updated',
+      taskId: updatedTask.id,
+      taskTitle: updatedTask.title,
+      details: 'Task title/description updated'
+    });
 
     return res.json({ task: updatedTask });
   });
@@ -197,19 +223,7 @@ export function createTasksRouter(db, taskCache = null) {
             [id]
           );
 
-      if (updateResult.rows.length === 0) {
-        return null;
-      }
-
-      const task = updateResult.rows[0];
-      const action = task.completed ? 'completed' : 'reopened';
-      await client.query(
-        `INSERT INTO task_activities (task_id, task_title, action, details)
-         VALUES ($1, $2, $3, $4)`,
-        [task.id, task.title, action, `Task marked as ${action}`]
-      );
-
-      return task;
+      return updateResult.rows[0] ?? null;
     });
 
     if (!updatedTask) {
@@ -217,6 +231,15 @@ export function createTasksRouter(db, taskCache = null) {
     }
 
     if (taskCache) await taskCache.invalidateTasks();
+
+    const action = updatedTask.completed ? 'completed' : 'reopened';
+    await emitTaskEvent({
+      eventType: updatedTask.completed ? 'task.completed' : 'task.reopened',
+      action,
+      taskId: updatedTask.id,
+      taskTitle: updatedTask.title,
+      details: `Task marked as ${action}`
+    });
 
     return res.json({ task: updatedTask });
   });
@@ -238,21 +261,7 @@ export function createTasksRouter(db, taskCache = null) {
          RETURNING id, title`,
         [id]
       );
-
-      if (deleteResult.rows.length === 0) {
-        return null;
-      }
-
-      const removed = deleteResult.rows[0];
-      // Pass NULL for task_id because the referenced task row was just deleted.
-      // Preserving `task_title` keeps the audit trail human-readable.
-      await client.query(
-        `INSERT INTO task_activities (task_id, task_title, action, details)
-         VALUES ($1, $2, $3, $4)`,
-        [null, removed.title, 'deleted', `Task #${removed.id} deleted`]
-      );
-
-      return removed;
+      return deleteResult.rows[0] ?? null;
     });
 
     if (!deletedTask) {
@@ -260,6 +269,14 @@ export function createTasksRouter(db, taskCache = null) {
     }
 
     if (taskCache) await taskCache.invalidateTasks();
+
+    await emitTaskEvent({
+      eventType: 'task.deleted',
+      action: 'deleted',
+      taskId: deletedTask.id,
+      taskTitle: deletedTask.title,
+      details: `Task #${deletedTask.id} deleted`
+    });
 
     return res.json({ deletedId: deletedTask.id });
   });

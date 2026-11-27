@@ -81,12 +81,15 @@ function createMockDb({ healthy = true } = {}) {
     async checkHealth() {
       return healthy ? { ok: true } : { ok: false, error: 'ECONNREFUSED' };
     },
-    async query(sql) {
+    async query(sql, params = []) {
       if (sql.includes('FROM tasks')) {
         return { rows: [...tasks] };
       }
       if (sql.includes('FROM task_activities')) {
         return { rows: [...activities] };
+      }
+      if (sql.startsWith('INSERT INTO task_activities')) {
+        return mockClient.query(sql, params);
       }
       throw new Error(`Unexpected mock query SQL: ${sql}`);
     },

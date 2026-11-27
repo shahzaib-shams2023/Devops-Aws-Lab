@@ -73,8 +73,15 @@ export function createDatabase(overrides = {}) {
           task_title VARCHAR(200) NOT NULL,
           action VARCHAR(50) NOT NULL,
           details TEXT NOT NULL DEFAULT '',
+          event_id VARCHAR(64) UNIQUE,
           created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
         );
+      `);
+
+      // Idempotent column migration for existing volumes created in Stages 1-3.
+      await client.query(`
+        ALTER TABLE task_activities
+        ADD COLUMN IF NOT EXISTS event_id VARCHAR(64) UNIQUE;
       `);
 
       schemaInitialized = true;

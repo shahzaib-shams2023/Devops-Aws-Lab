@@ -23,6 +23,7 @@ export function createApp(db, options = {}) {
   const corsOrigin = options.corsOrigin ?? process.env.CORS_ORIGIN ?? 'http://localhost:5173';
   const redisCache = options.redisCache ?? null;
   const taskCache = options.taskCache ?? null;
+  const kafkaProducer = options.kafkaProducer ?? null;
 
   // CORS allows our React dev server (localhost:5173) to call our API (localhost:4000).
   // Once behind Nginx reverse proxy in Stage 2, frontend and API share one origin.
@@ -63,8 +64,9 @@ export function createApp(db, options = {}) {
   app.get('/health', async (_req, res) => {
     const dbStatus = await db.checkHealth();
     const redisStatus = redisCache ? await redisCache.checkHealth() : { ok: false, error: 'not_configured' };
+    const kafkaStatus = kafkaProducer ? await kafkaProducer.checkHealth() : { ok: false, error: 'not_configured' };
     // API remains 200 OK as long as PostgreSQL (source of truth) is healthy;
-    // Redis is a non-critical cache so losing Redis degrades latency, not availability.
+    // Redis and Kafka failures degrade caching/async events without taking down reads/writes.
     const statusCode = dbStatus.ok ? 200 : 503;
 
     res.status(statusCode).json({
@@ -73,12 +75,13 @@ export function createApp(db, options = {}) {
       timestamp: new Date().toISOString(),
       dependencies: {
         database: dbStatus.ok ? 'connected' : 'disconnected',
-        redis: redisStatus.ok ? 'connected' : 'disconnected'
+        redis: redisStatus.ok ? 'connected' : 'disconnected',
+        kafka: kafkaStatus.ok ? 'connected' : 'disconnected'
       }
     });
   });
 
-  app.use('/api/tasks', createTasksRouter(db, taskCache));
+  app.use('/api/tasks', createTasksRouter(db, { taskCache, kafkaProducer }));
 
   // Catch-all for unknown routes
   app.use((_req, res) => {

@@ -100,17 +100,20 @@ Real-world web applications separate responsibilities into three logical layers 
    - **Event Stream (Kafka — Stage 4):** Durable, ordered, replayable log of facts ("task.created") consumed independently by multiple services.
    - **Message Queue (SQS — Stage 5):** Point-to-point work queue for asynchronous background jobs ("send notification email") deleted once processed.
 
-### 2.2 Request Flow Diagram (Stage 3: Reverse Proxy + Redis Cache + PostgreSQL)
+### 2.2 Request Flow Diagram (Stage 4: Reverse Proxy + Redis + Kafka Event Stream)
 
 ```mermaid
 flowchart LR
     Browser["Browser"] -->|"HTTP :3000"| Nginx["Nginx Reverse Proxy\n(taskflow-frontend :80)"]
     Nginx -->|"proxy_pass http://backend:4000"| API["Express API\n(taskflow-backend :4000)"]
-    API -->|"1. Check Cache (GET/SET/DEL)"| Redis[("Redis\n(taskflow-redis :6379)\nRAM Cache + SWR Lock")]
-    API -->|"2. Source of Truth / Cache Miss"| DB[("PostgreSQL\n(taskflow-postgres :5432)\nVolume: taskflow_pgdata")]
+    API -->|"1. Cache-Aside + SWR"| Redis[("Redis\n(taskflow-redis :6379)")]
+    API -->|"2. Task CRUD"| DB[("PostgreSQL\n(taskflow-postgres :5432)")]
+    API -->|"3. Publish task.* events"| Kafka["Apache Kafka KRaft\n(taskflow-kafka :9092)\nTopic: taskflow.events"]
+    Kafka -->|"4. Consume (group: taskflow-activity-group)"| Consumer["Kafka Consumer Worker\n(taskflow-kafka-consumer)"]
+    Consumer -->|"5. Idempotent INSERT task_activities"| DB
 ```
 
-*(As we complete Stages 4–5, this diagram will expand to include Kafka and SQS Workers.)*
+*(In Stage 5, we will add the SQS-compatible message queue and notification worker.)*
 
 ### 2.3 Database Communication & Resilience
 - **Connection Pool (`pg.Pool`):** Opening a brand-new TCP + TLS + PostgreSQL handshake for every HTTP request takes milliseconds and exhausts database memory under load. A pool keeps a small set of reusable connections open (e.g., max 10).
@@ -196,5 +199,30 @@ flowchart LR
 
 ---
 
-> *Upcoming sections (Parts 4, 5, 7–12) will be added progressively as we complete Stages 4 through 9: AWS Fundamentals, Kubernetes, Kafka & Queues, Blue-Green Deployments, CI/CD & Terraform, Production AWS Architecture, 50+ Interview Questions, and Hands-On Break-Fix Exercises.*
+## Part 7: Kafka and Event-Driven Architecture (Stage 4)
+
+### 7.1 Core Kafka Concepts
+- **What Kafka is:** A distributed, durable **event streaming log** (append-only commit log on disk). Unlike a traditional HTTP call where the caller waits for the receiver to be online right now, Kafka stores events durably so consumers can read them at their own pace—or replay them later.
+- **Broker:** A Kafka server (`taskflow-kafka`) that receives, stores, and serves event records. (We run Kafka in **KRaft mode**, which removes the older Zookeeper dependency.)
+- **Topic:** A named stream of related events (`taskflow.events`).
+- **Partition:** Topics are split into ordered shards (`KAFKA_NUM_PARTITIONS=3`). TaskFlow sends `key: String(taskId)` so all events for the same task land in the **same partition** in strict chronological order.
+- **Producer:** The application publishing events (`taskflow-backend` emitting `task.created`, `task.updated`, `task.completed`, `task.deleted`).
+- **Consumer & Consumer Group:** A service reading from a topic (`taskflow-kafka-consumer` in group `taskflow-activity-group`). Within one consumer group, Kafka assigns each partition to one consumer instance so work scales horizontally; *different* consumer groups each receive their own independent copy of every event!
+- **Offset:** A sequential integer (`0, 1, 2, ...`) tracking the consumer group's position in each partition.
+- **What happens when a consumer goes offline:** Events stay safely in Kafka. When `taskflow-kafka-consumer` restarts, it resumes from its last committed **offset** and catches up automatically!
+
+### 7.2 Why Event-Driven Architecture & Idempotency Matter
+- **Kafka vs. HTTP:** An HTTP call is tightly coupled (if the audit service is down, the request fails or blocks). With Kafka, `taskflow-backend` publishes `task.created` and responds to the user immediately; analytics, audit logs, and search indexers react independently.
+- **Idempotency (`event_id`):** Networks and consumer crashes can cause **at-least-once** delivery (the same message delivered twice). In [processor.js](workers/kafka-consumer/src/processor.js), we store `event_id` with a `UNIQUE` constraint and `ON CONFLICT (event_id) DO NOTHING` so duplicate deliveries never create duplicate activity rows.
+
+### 7.3 Learning Exercise: The Transactional Outbox Pattern
+In our simple setup, `backend` writes to PostgreSQL and then calls `kafkaProducer.publishTaskEvent()`. What if PostgreSQL commits, and **1 millisecond later** the backend container crashes before sending to Kafka?
+- **The Transactional Outbox Pattern** solves this in production:
+  1. Inside the **same PostgreSQL transaction** as `INSERT INTO tasks`, the backend also inserts the event into an `outbox` table.
+  2. A separate relay process (or Debezium CDC) reads unpublished rows from `outbox`, publishes them to Kafka, and marks them sent.
+  3. Because both writes share one ACID transaction, the event can never be lost!
+
+---
+
+> *Upcoming sections (Parts 4, 5, 8–12) will be added progressively as we complete Stages 5 through 9: SQS Queues, AWS Fundamentals, Kubernetes, Blue-Green Deployments, CI/CD & Terraform, Production AWS Architecture, 50+ Interview Questions, and Hands-On Break-Fix Exercises.*
 
